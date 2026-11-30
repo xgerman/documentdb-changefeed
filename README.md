@@ -5,7 +5,7 @@ PostgreSQL logical decoding and DocumentDB's existing aggregation/cursor UDF.
 The reference supports **inserts and deletes with default replica identity**,
 plus operator updates and replacements, per-event resume, independent
 readers, and filtered batches.
-It does not require the companion core patch or hook chaining.
+The provider does not chain hooks.
 
 **Not production-ready.** Positional updates, pre-images, timestamp starts,
 distribution, absent-namespace watches, archives, and durable failover are
@@ -168,6 +168,4 @@ Memory exhaustion is an explicit error, not a partial successful batch.
 The logical reference does not use this diagnostic or inherit its token format.
 Production readiness still requires broader lifecycle coverage,
 positional update support, authenticated tokens and migration policy, additional
-failure/resource tests, and broader backend/gateway compatibility. The bundled
-replica-identity patch is a deferred storage-policy experiment, not a prerequisite
-for the logical reference.
+failure/resource tests, and broader backend/gateway compatibility.
