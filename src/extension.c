@@ -17,8 +17,6 @@ int ResumeRetentionSeconds = 24 * 60 * 60;
 static bool (**AvailabilityHook)(void) = NULL;
 
 void _PG_init(void);
-void _PG_fini(void);
-
 static bool
 Available(void)
 {
@@ -50,14 +48,6 @@ _PG_init(void)
 	InitializeDemandCapture();
 	if (AvailabilityHook != NULL)
 		*AvailabilityHook = Available;
-}
-
-void
-_PG_fini(void)
-{
-	FinalizeUpdateCapture();
-	if (AvailabilityHook != NULL && *AvailabilityHook == Available)
-		*AvailabilityHook = NULL;
 }
 
 Datum

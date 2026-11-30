@@ -4,6 +4,8 @@
 #include "postgres.h"
 
 #include <bson.h>
+#include <errno.h>
+#include <stdlib.h>
 #include "access/xlog.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
@@ -13,6 +15,7 @@
 #include "miscadmin.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/inval.h"
 #include "utils/pg_lsn.h"
@@ -80,6 +83,18 @@ CopyBson(const bson_t *value)
 	return result;
 }
 
+static bool
+UpdateDescriptionEnabled(Datum value, bool isNull)
+{
+	bson_t options;
+	bson_iter_t setting;
+	if (isNull)
+		return false;
+	InitBson(value, &options);
+	return bson_iter_init_find(&setting, &options, "enableUpdateDescription") &&
+		   BSON_ITER_HOLDS_BOOL(&setting) && bson_iter_bool(&setting);
+}
+
 static void
 ValidateNamespace(text *value)
 {
@@ -92,8 +107,15 @@ ValidateNamespace(text *value)
 static void
 CheckRetention(void)
 {
-	if (SPI_execute("SELECT pg_size_bytes(current_setting('max_slot_wal_keep_size')) > 0",
-					true, 1) != SPI_OK_SELECT || !DatumGetBool(Column(1)))
+	const char *value = GetConfigOption("max_slot_wal_keep_size", true, false);
+	char *end;
+	int64 amount;
+	if (value == NULL)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					   errmsg("changefeed requires a finite positive max_slot_wal_keep_size")));
+	errno = 0;
+	amount = strtoll(value, &end, 10);
+	if (errno != 0 || amount <= 0)
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					   errmsg("changefeed requires a finite positive max_slot_wal_keep_size")));
 }
@@ -142,17 +164,8 @@ documentdb_changefeed_register(PG_FUNCTION_ARGS)
 					   errmsg("the reference changefeed does not support sharded collections")));
 	if (captureUpdates)
 	{
-		bson_t options;
-		bson_iter_t setting;
 		Datum value = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 3, &isNull);
-		bool enabled = false;
-		if (!isNull)
-		{
-			InitBson(value, &options);
-			enabled = bson_iter_init_find(&setting, &options, "enableUpdateDescription") &&
-				BSON_ITER_HOLDS_BOOL(&setting) && bson_iter_bool(&setting);
-		}
-		if (!enabled)
+		if (!UpdateDescriptionEnabled(value, isNull))
 			ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						   errmsg("update capture requires enableUpdateDescription on the collection")));
 	}
@@ -169,6 +182,11 @@ documentdb_changefeed_register(PG_FUNCTION_ARGS)
 	for (int index = 0; index < 16; index++)
 		snprintf(hex + index * 2, 3, "%02x", random[index]);
 	generation = pstrdup(hex);
+	{
+		Oid lockType = INT8OID;
+		Datum lockKey = FeedLockKey(relation);
+		Execute("SELECT pg_advisory_xact_lock($1)", 1, &lockType, &lockKey, true);
+	}
 	{
 		Oid insertTypes[] = {TEXTOID, TEXTOID, TEXTOID, OIDOID, TEXTOID, LSNOID, BOOLOID};
 		Datum insertValues[] = {values[0], values[1], values[2],
@@ -214,40 +232,61 @@ documentdb_changefeed_unregister(PG_FUNCTION_ARGS)
 	if (SPI_processed == 1)
 	{
 		Oid relation = DatumGetObjectId(Column(1));
-		char *generation = TextDatumGetCString(Column(2));
-		bool capture = DatumGetBool(Column(3));
-		bool owned = DatumGetBool(Column(4));
-		char *slot = TextDatumGetCString(Column(5));
-		bool restore = DatumGetBool(Column(6));
 		Oid lockType = INT8OID;
-		Datum lockKey = Int64GetDatum(((uint64) 0x43463101 << 32) | relation);
+		Datum lockKey = FeedLockKey(relation);
 		Execute("SELECT pg_advisory_xact_lock($1)", 1, &lockType, &lockKey, true);
-		if (owned)
+		Execute("SELECT f.relation_id,f.generation,f.capture_updates,f.auto_owned,f.slot,"
+				" f.restore_update_description AND COALESCE(f.relation_id="
+				" to_regclass('documentdb_data.documents_' || c.collection_id)::oid"
+				" AND f.storage_id=pg_relation_filenode(f.relation_id),false)"
+				" FROM documentdb_changefeed.feeds f LEFT JOIN documentdb_api_catalog.collections c"
+				" ON c.database_name=f.database_name AND c.collection_name=f.collection_name"
+				" WHERE f.database_name=$1 AND f.collection_name=$2", 2, types, values, true);
+		if (SPI_processed == 1)
 		{
-			Oid slotType = TEXTOID;
-			Datum slotValue = CStringGetTextDatum(slot);
-			Execute("SELECT 1 FROM pg_replication_slots WHERE slot_name=$1"
-					" AND database=current_database() AND plugin='pg_documentdb_changefeed'",
-					1, &slotType, &slotValue, true);
-			if (SPI_processed == 1)
-				Execute("SELECT pg_drop_replication_slot($1)", 1, &slotType, &slotValue, false);
+			Oid lockedRelation = DatumGetObjectId(Column(1));
+			char *generation = TextDatumGetCString(Column(2));
+			bool capture = DatumGetBool(Column(3));
+			bool owned = DatumGetBool(Column(4));
+			char *slot = TextDatumGetCString(Column(5));
+			bool restore = DatumGetBool(Column(6));
+			if (lockedRelation != relation)
+			{
+				Datum newLockKey = FeedLockKey(lockedRelation);
+				Execute("SELECT pg_advisory_xact_lock($1)", 1, &lockType, &newLockKey, true);
+			}
+			if (owned)
+			{
+				Oid slotType = TEXTOID;
+				Datum slotValue = CStringGetTextDatum(slot);
+				Execute("SELECT 1 FROM pg_replication_slots WHERE slot_name=$1"
+						" AND database=current_database() AND plugin='pg_documentdb_changefeed'",
+						1, &slotType, &slotValue, true);
+				if (SPI_processed == 1)
+					Execute("SELECT pg_drop_replication_slot($1)", 1, &slotType, &slotValue, false);
+			}
+			if (capture && get_rel_name(lockedRelation) != NULL)
+			{
+				char *table = quote_qualified_identifier(get_namespace_name(get_rel_namespace(lockedRelation)),
+														get_rel_name(lockedRelation));
+				Execute(psprintf("DROP TRIGGER IF EXISTS %s ON %s",
+								 quote_identifier(psprintf("cf_update_%.16s", generation)), table),
+						0, NULL, NULL, false);
+			}
+			if (owned && restore)
+				Execute("SELECT documentdb_api.coll_mod($1,$2,"
+						" json_build_object('collMod',$2,'enableUpdateDescription',false)::text::documentdb_core.bson)",
+						2, types, values, false);
+			{
+				Oid deleteTypes[] = {TEXTOID, TEXTOID, TEXTOID};
+				Datum deleteValues[] = {values[0], values[1],
+										CStringGetTextDatum(generation)};
+				Execute("DELETE FROM documentdb_changefeed.feeds"
+						" WHERE database_name=$1 AND collection_name=$2 AND generation=$3",
+						3, deleteTypes, deleteValues, false);
+			}
 		}
-		if (capture && get_rel_name(relation) != NULL)
-		{
-			char *table = quote_qualified_identifier(get_namespace_name(get_rel_namespace(relation)),
-													get_rel_name(relation));
-			Execute(psprintf("DROP TRIGGER IF EXISTS %s ON %s",
-							 quote_identifier(psprintf("cf_update_%.16s", generation)), table),
-					0, NULL, NULL, false);
-		}
-		if (owned && restore)
-			Execute("SELECT documentdb_api.coll_mod($1,$2,"
-					" json_build_object('collMod',$2,'enableUpdateDescription',false)::text::documentdb_core.bson)",
-					2, types, values, false);
 	}
-	Execute("DELETE FROM documentdb_changefeed.feeds"
-			" WHERE database_name=$1 AND collection_name=$2",
-			2, types, values, false);
 	SPI_finish();
 	PG_RETURN_VOID();
 }
@@ -448,14 +487,7 @@ ProvisionFeed(text *database, text *collection, Oid relation, bool replace)
 		ereport(ERROR, (errmsg("changefeed collection disappeared during activation")));
 	{
 		Datum value = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isNull);
-		if (!isNull)
-		{
-			bson_t options;
-			bson_iter_t setting;
-			InitBson(value, &options);
-			enabled = bson_iter_init_find(&setting, &options, "enableUpdateDescription") &&
-				BSON_ITER_HOLDS_BOOL(&setting) && bson_iter_bool(&setting);
-		}
+		enabled = UpdateDescriptionEnabled(value, isNull);
 	}
 	if (!enabled)
 		Execute("SELECT documentdb_api.coll_mod($1,$2,"
@@ -566,7 +598,7 @@ documentdb_changefeed_aggregate(PG_FUNCTION_ARGS)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						   errmsg("changefeed does not support sharded collections")));
 		Oid lockType = INT8OID;
-		Datum lockKey = Int64GetDatum(((uint64) 0x43463101 << 32) | relation);
+		Datum lockKey = FeedLockKey(relation);
 		Execute("SELECT pg_advisory_xact_lock($1)", 1, &lockType, &lockKey, true);
 	}
 	registered = ReadFeed(types, args, &feed);
@@ -597,7 +629,9 @@ documentdb_changefeed_aggregate(PG_FUNCTION_ARGS)
 		horizon = DatumGetLSN(Column(3));
 		if (!feed.owned && DatumGetLSN(Column(2)) != feed.start)
 			ereport(ERROR, (errmsg("changefeed slot has been advanced or replaced")));
-		if (horizon - DatumGetLSN(Column(1)) > 256 * 1024 * 1024)
+		XLogRecPtr restart = DatumGetLSN(Column(1));
+		if (horizon > restart &&
+			horizon - restart > 256 * 1024 * 1024)
 			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						   errmsg("changefeed retained scan exceeds 256 MiB; close the feed")));
 		position = horizon;
@@ -611,6 +645,8 @@ documentdb_changefeed_aggregate(PG_FUNCTION_ARGS)
 	}
 	if (resume != NULL && batchCount > 0)
 	{
+		char *databaseName = text_to_cstring(database);
+		char *collectionName = text_to_cstring(collection);
 		Oid readTypes[] = {TEXTOID, LSNOID, TEXTOID, TEXTOID, TEXTOID};
 		Datum readArgs[] = {CStringGetTextDatum(feed.slot), LSNGetDatum(horizon),
 						   CStringGetTextDatum(psprintf("%u", feed.relation)),
@@ -665,8 +701,8 @@ documentdb_changefeed_aggregate(PG_FUNCTION_ARGS)
 							(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * INT64CONST(86400000)) * 1000;
 			}
 			rawToken = Token(&feed, current, currentOrdinal, observed);
-			delivered = EventDocument(&event, rawToken, text_to_cstring(database),
-									  text_to_cstring(collection));
+			delivered = EventDocument(&event, rawToken, databaseName,
+									  collectionName);
 			if (VARSIZE_ANY_EXHDR(delivered) > batchBytes - bytes)
 			{
 				if (count == 0)

@@ -98,22 +98,35 @@ CaptureGeneration(Oid source)
 	TupleTableSlot *slot;
 	ScanKeyData key;
 	char *generation = NULL;
+	int relationAttnum;
+	int captureAttnum;
+	int generationAttnum;
 
 	if (!OidIsValid(get_extension_oid("documentdb_changefeed", true)))
 		return NULL;
 	schema = get_namespace_oid("documentdb_changefeed", false);
 	oid = get_relname_relid("feeds", schema);
 	feeds = table_open(oid, AccessShareLock);
+	relationAttnum = get_attnum(oid, "relation_id");
+	captureAttnum = get_attnum(oid, "capture_updates");
+	generationAttnum = get_attnum(oid, "generation");
+	if (relationAttnum == InvalidAttrNumber ||
+		captureAttnum == InvalidAttrNumber ||
+		generationAttnum == InvalidAttrNumber)
+	{
+		table_close(feeds, AccessShareLock);
+		return NULL;
+	}
 	slot = table_slot_create(feeds, NULL);
-	ScanKeyInit(&key, 4, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(source));
+	ScanKeyInit(&key, relationAttnum, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(source));
 	scan = table_beginscan(feeds, GetActiveSnapshot(), 1, &key);
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
 		bool isNull;
-		Datum enabled = slot_getattr(slot, 8, &isNull);
+		Datum enabled = slot_getattr(slot, captureAttnum, &isNull);
 		if (!isNull && DatumGetBool(enabled))
 		{
-			Datum value = slot_getattr(slot, 6, &isNull);
+			Datum value = slot_getattr(slot, generationAttnum, &isNull);
 			if (!isNull)
 				generation = TextDatumGetCString(value);
 		}
@@ -200,7 +213,7 @@ Subtransaction(SubXactEvent event, SubTransactionId subid,
 			entry->subid = parent;
 		else if (event == SUBXACT_EVENT_ABORT_SUB)
 		{
-			UpdateBytes -= VARSIZE(entry->description);
+			UpdateBytes -= VARSIZE_ANY(entry->description);
 			pfree(entry->description);
 			pfree(entry->generation);
 			hash_search(Updates, &entry->key, HASH_REMOVE, NULL);
@@ -240,8 +253,8 @@ Build(BsonUpdateTracker *tracker, CommandUpdateType type)
 	Core.endArray(&writer, &removed);
 	Core.emptyArray(&writer, "truncatedArrays", -1);
 	description = Core.get(&writer);
-	if (VARSIZE(description) > 16 * 1024 * 1024 ||
-		UpdateBytes + VARSIZE(description) > 32 * 1024 * 1024)
+	if (VARSIZE_ANY(description) > 16 * 1024 * 1024 ||
+		UpdateBytes + VARSIZE_ANY(description) > 32 * 1024 * 1024)
 		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					   errmsg("reference update tracking budget exceeded")));
 	saved = MemoryContextSwitchTo(TopTransactionContext);
@@ -262,23 +275,24 @@ Build(BsonUpdateTracker *tracker, CommandUpdateType type)
 	subid = GetCurrentSubTransactionId();
 	entry = hash_search(Updates, &tracker->key, HASH_ENTER, &found);
 	if (found)
-		ereport(ERROR, (errmsg("ambiguous reference update ledger")));
+	{
+		UpdateBytes -= VARSIZE_ANY(entry->description);
+		pfree(entry->description);
+		pfree(entry->generation);
+	}
 	entry->subid = subid;
 	entry->generation = generation;
 	entry->type = type;
 	entry->description = copy;
-	UpdateBytes += VARSIZE(entry->description);
+	UpdateBytes += VARSIZE_ANY(entry->description);
 	MemoryContextSwitchTo(saved);
 	return description;
 }
 
 static pgbson *
-TupleValue(HeapTuple tuple, Relation relation, const char *name)
+TupleValue(HeapTuple tuple, Relation relation, Oid bsonType, const char *name)
 {
 	TupleDesc descriptor = RelationGetDescr(relation);
-	Oid bsonType = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
-								  CStringGetDatum("bson"),
-								  ObjectIdGetDatum(get_namespace_oid("documentdb_core", false)));
 	for (int index = 0; index < descriptor->natts; index++)
 	{
 		Form_pg_attribute attribute = TupleDescAttr(descriptor, index);
@@ -310,6 +324,7 @@ documentdb_changefeed_capture_update(PG_FUNCTION_ARGS)
 	pgbson_writer documentKey;
 	pgbson *keyDocument;
 	pgbson *message;
+	Oid bsonType;
 
 	if (!CALLED_AS_TRIGGER(fcinfo))
 		ereport(ERROR, (errmsg("capture_update must be invoked as a row trigger")));
@@ -325,17 +340,21 @@ documentdb_changefeed_capture_update(PG_FUNCTION_ARGS)
 	key.relation = RelationGetRelid(trigger->tg_relation);
 	key.tid = trigger->tg_trigtuple->t_self;
 	entry = Updates == NULL ? NULL : hash_search(Updates, &key, HASH_FIND, NULL);
-	oldDocument = TupleValue(trigger->tg_trigtuple, trigger->tg_relation, "document");
-	newDocument = TupleValue(trigger->tg_newtuple, trigger->tg_relation, "document");
+	bsonType = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+							   CStringGetDatum("bson"),
+							   ObjectIdGetDatum(get_namespace_oid("documentdb_core", false)));
+	oldDocument = TupleValue(trigger->tg_trigtuple, trigger->tg_relation, bsonType, "document");
+	newDocument = TupleValue(trigger->tg_newtuple, trigger->tg_relation, bsonType, "document");
 	if (entry == NULL &&
-		(VARSIZE(oldDocument) != VARSIZE(newDocument) ||
-		 memcmp(VARDATA(oldDocument), VARDATA(newDocument), VARSIZE_ANY_EXHDR(oldDocument)) != 0))
+		(VARSIZE_ANY(oldDocument) != VARSIZE_ANY(newDocument) ||
+		 memcmp(VARDATA_ANY(oldDocument), VARDATA_ANY(newDocument),
+				VARSIZE_ANY_EXHDR(oldDocument)) != 0))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					   errmsg("reference update capture requires tracked collection API writes")));
 	if (entry != NULL &&
 		strcmp(entry->generation, trigger->tg_trigger->tgargs[0]) != 0)
 		ereport(ERROR, (errmsg("reference update capture generation changed")));
-	identifier = TupleValue(trigger->tg_newtuple, trigger->tg_relation, "object_id");
+	identifier = TupleValue(trigger->tg_newtuple, trigger->tg_relation, bsonType, "object_id");
 	Core.iterator(identifier, &iterator);
 	if (!bson_iter_next(&iterator))
 		ereport(ERROR, (errmsg("reference update capture requires a document key")));
@@ -368,7 +387,7 @@ documentdb_changefeed_capture_update(PG_FUNCTION_ARGS)
 					  );
 	if (entry != NULL)
 	{
-		UpdateBytes -= VARSIZE(entry->description);
+		UpdateBytes -= VARSIZE_ANY(entry->description);
 		pfree(entry->description);
 		pfree(entry->generation);
 		hash_search(Updates, &key, HASH_REMOVE, NULL);

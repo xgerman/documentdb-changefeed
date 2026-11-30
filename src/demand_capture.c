@@ -16,6 +16,7 @@
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/pg_lsn.h"
 #include "utils/snapmgr.h"
@@ -24,9 +25,6 @@
 #include "utils/wait_event.h"
 
 #include "changefeed.h"
-
-#define FEED_LOCK_PREFIX 0x43463101
-#define MAINTENANCE_LOCK_PREFIX 0x43464d01
 
 typedef struct ActivationRequest
 {
@@ -48,6 +46,7 @@ typedef struct OwnedFeed
 } OwnedFeed;
 
 static MemoryContext OutsideTransactionMemory;
+static HTAB *CheckedMaintenanceDatabases = NULL;
 
 static void
 Begin(void)
@@ -92,7 +91,7 @@ static bool
 TryLockFeed(Oid relation)
 {
 	Oid type = INT8OID;
-	Datum value = Int64GetDatum(((uint64) FEED_LOCK_PREFIX << 32) | relation);
+	Datum value = FeedLockKey(relation);
 	Execute("SELECT pg_try_advisory_xact_lock($1)", 1, &type, &value);
 	return DatumGetBool(Column(1));
 }
@@ -381,7 +380,8 @@ Maintain(void)
 							" ORDER BY observed_at DESC LIMIT 1", 3, types, values);
 					if (SPI_processed == 1)
 						advance = DatumGetLSN(Column(1));
-					if (horizon - restart > 256 * 1024 * 1024)
+					if (horizon > restart &&
+						horizon - restart > 256 * 1024 * 1024)
 						advance = horizon;
 					if (!XLogRecPtrIsInvalid(advance) && advance > confirmed)
 					{
@@ -397,7 +397,10 @@ Maintain(void)
 					{
 						Oid checkpointTypes[] = {TEXTOID, TEXTOID, LSNOID};
 						Datum checkpointValues[] = {values[0], values[1], LSNGetDatum(horizon)};
-						Execute("INSERT INTO documentdb_changefeed.checkpoints VALUES ($1,$2,clock_timestamp(),$3)",
+						Execute("INSERT INTO documentdb_changefeed.checkpoints VALUES ($1,$2,clock_timestamp(),$3)"
+								" ON CONFLICT (database_name,collection_name,observed_at)"
+								" DO UPDATE SET position=GREATEST(documentdb_changefeed.checkpoints.position,"
+								" EXCLUDED.position)",
 								3, checkpointTypes, checkpointValues);
 					}
 				}
@@ -531,6 +534,16 @@ documentdb_changefeed_launcher_main(Datum argument)
 {
 	WorkerSignals();
 	BackgroundWorkerInitializeConnection("postgres", NULL, 0);
+	if (CheckedMaintenanceDatabases == NULL)
+	{
+		HASHCTL control = {0};
+		control.keysize = sizeof(Oid);
+		control.entrysize = sizeof(Oid);
+		control.hcxt = TopMemoryContext;
+		CheckedMaintenanceDatabases =
+			hash_create("documentdb_changefeed maintenance database cache", 32,
+						&control, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
 	for (;;)
 	{
 		List *databases = NIL;
@@ -556,11 +569,17 @@ documentdb_changefeed_launcher_main(Datum argument)
 		{
 			BackgroundWorker worker;
 			BackgroundWorkerHandle *handle;
+			Oid database = lfirst_oid(cell);
+			bool found;
+			hash_search(CheckedMaintenanceDatabases, &database, HASH_FIND, &found);
+			if (found)
+				continue;
 			WorkerDefinition(&worker, "documentdb_changefeed_maintenance_main",
-							 ObjectIdGetDatum(lfirst_oid(cell)));
+							 ObjectIdGetDatum(database));
 			if (!RegisterDynamicBackgroundWorker(&worker, &handle))
 				break;
 			pfree(handle);
+			hash_search(CheckedMaintenanceDatabases, &database, HASH_ENTER, &found);
 		}
 		list_free(databases);
 		ResetLatch(MyLatch);

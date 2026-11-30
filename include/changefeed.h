@@ -15,6 +15,13 @@ extern PGDLLEXPORT Datum documentdb_changefeed_aggregate(PG_FUNCTION_ARGS);
 extern bool ChangefeedEnabled;
 extern bool ChangefeedPreloaded;
 extern int ResumeRetentionSeconds;
+#define FEED_LOCK_PREFIX 0x43463101
+#define MAINTENANCE_LOCK_PREFIX 0x43464d01
+static inline Datum
+FeedLockKey(Oid relation)
+{
+	return Int64GetDatum(((uint64) FEED_LOCK_PREFIX << 32) | relation);
+}
 extern PGDLLEXPORT void documentdb_changefeed_activation_main(Datum argument);
 extern PGDLLEXPORT void documentdb_changefeed_maintenance_main(Datum argument);
 extern PGDLLEXPORT void documentdb_changefeed_launcher_main(Datum argument);
