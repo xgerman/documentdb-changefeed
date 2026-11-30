@@ -2,6 +2,7 @@ ALTER TABLE documentdb_changefeed.feeds
     ADD COLUMN auto_owned boolean NOT NULL DEFAULT false,
     ADD COLUMN last_activity timestamptz NOT NULL DEFAULT clock_timestamp(),
     ADD COLUMN restore_update_description boolean NOT NULL DEFAULT false;
+CREATE INDEX feeds_relation_id_idx ON documentdb_changefeed.feeds (relation_id);
 
 CREATE TABLE documentdb_changefeed.checkpoints (
     database_name text NOT NULL,

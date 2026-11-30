@@ -96,6 +96,7 @@ Begin(LogicalDecodingContext *context, ReorderBufferTXN *transaction)
 	state->events = NIL;
 	state->updates = NULL;
 	state->ordinal = 0;
+	state->bytes = 0;
 }
 
 static const uint8_t *
@@ -243,9 +244,10 @@ Commit(LogicalDecodingContext *context, ReorderBufferTXN *transaction,
 				continue;
 			bson_init_static(&stored, pending->data, pending->length);
 			event = bson_copy(&stored);
-			BSON_APPEND_DATE_TIME(event, "wallTime",
-								  transaction->xact_time.commit_time / 1000 +
-								  (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * INT64CONST(86400000));
+			if (!BSON_APPEND_DATE_TIME(event, "wallTime",
+									   transaction->xact_time.commit_time / 1000 +
+									   (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * INT64CONST(86400000)))
+				ereport(ERROR, (errmsg("changefeed event could not append commit time")));
 			if (pending->update)
 			{
 				bson_t metadata;
@@ -258,7 +260,8 @@ Commit(LogicalDecodingContext *context, ReorderBufferTXN *transaction,
 					if (strcmp(name, "operationType") == 0 ||
 						strcmp(name, "fullDocument") == 0 ||
 						strcmp(name, "updateDescription") == 0)
-						bson_append_value(event, name, -1, bson_iter_value(&iterator));
+						if (!bson_append_value(event, name, -1, bson_iter_value(&iterator)))
+							ereport(ERROR, (errmsg("changefeed event could not append update metadata")));
 				}
 			}
 			if (event->len > 16 * 1024 * 1024 ||
@@ -283,6 +286,7 @@ Commit(LogicalDecodingContext *context, ReorderBufferTXN *transaction,
 	MemoryContextReset(state->transactionMemory);
 	state->events = NIL;
 	state->updates = NULL;
+	state->bytes = 0;
 }
 
 static bool
@@ -336,6 +340,8 @@ Change(LogicalDecodingContext *context, ReorderBufferTXN *transaction,
 		return;
 	if (change->action == REORDER_BUFFER_CHANGE_INSERT)
 	{
+		if (change->data.tp.newtuple == NULL)
+			ereport(ERROR, (errmsg("changefeed insert has no new tuple")));
 #if PG_VERSION_NUM >= 170000
 		tuple = change->data.tp.newtuple;
 #else
@@ -358,6 +364,8 @@ Change(LogicalDecodingContext *context, ReorderBufferTXN *transaction,
 	}
 	else if (change->action == REORDER_BUFFER_CHANGE_UPDATE)
 	{
+		if (change->data.tp.newtuple == NULL)
+			ereport(ERROR, (errmsg("changefeed update has no new tuple")));
 #if PG_VERSION_NUM >= 170000
 		tuple = change->data.tp.newtuple;
 #else
@@ -370,7 +378,7 @@ Change(LogicalDecodingContext *context, ReorderBufferTXN *transaction,
 	else
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("the reference changefeed does not support updates or truncation")));
+				 errmsg("the changefeed does not support this change type")));
 
 	if (insert)
 	{
@@ -382,25 +390,32 @@ Change(LogicalDecodingContext *context, ReorderBufferTXN *transaction,
 	{
 		if (!TupleBson(tuple, RelationGetDescr(relation), state->bsonType, "object_id", &document) ||
 			!bson_iter_init(&identifier, &document) || !bson_iter_next(&identifier))
-			ereport(ERROR, (errmsg("changefeed delete has no document key")));
+			ereport(ERROR, (errmsg("changefeed %s has no document key", operation)));
 	}
 	key = bson_new();
 	event = bson_new();
 	PG_TRY();
 	{
-		bson_append_value(key, "_id", -1, bson_iter_value(&identifier));
+		if (!bson_append_value(key, "_id", -1, bson_iter_value(&identifier)))
+			ereport(ERROR, (errmsg("changefeed event could not append document key")));
 		snprintf(position, sizeof(position), "%X/%X",
 				 LSN_FORMAT_ARGS(transaction->final_lsn));
-		BSON_APPEND_UTF8(event, "position", position);
-		BSON_APPEND_INT64(event, "ordinal", ++state->ordinal);
+		if (!BSON_APPEND_UTF8(event, "position", position))
+			ereport(ERROR, (errmsg("changefeed event could not append position")));
+		if (!BSON_APPEND_INT64(event, "ordinal", ++state->ordinal))
+			ereport(ERROR, (errmsg("changefeed event could not append ordinal")));
 		if (!update)
-			BSON_APPEND_UTF8(event, "operationType", operation);
-		BSON_APPEND_DOCUMENT(event, "documentKey", key);
+			if (!BSON_APPEND_UTF8(event, "operationType", operation))
+				ereport(ERROR, (errmsg("changefeed event could not append operation type")));
+		if (!BSON_APPEND_DOCUMENT(event, "documentKey", key))
+			ereport(ERROR, (errmsg("changefeed event could not append document key")));
 		if (insert)
-			BSON_APPEND_DOCUMENT(event, "fullDocument", &document);
-		BSON_APPEND_TIMESTAMP(event, "clusterTime",
-							  (uint32) timestamptz_to_time_t(transaction->xact_time.commit_time),
-							  (uint32) transaction->final_lsn);
+			if (!BSON_APPEND_DOCUMENT(event, "fullDocument", &document))
+				ereport(ERROR, (errmsg("changefeed event could not append full document")));
+		if (!BSON_APPEND_TIMESTAMP(event, "clusterTime",
+								  (uint32) timestamptz_to_time_t(transaction->xact_time.commit_time),
+								  (uint32) transaction->final_lsn))
+			ereport(ERROR, (errmsg("changefeed event could not append cluster time")));
 		StoreEvent(state, event, update);
 	}
 	PG_FINALLY();

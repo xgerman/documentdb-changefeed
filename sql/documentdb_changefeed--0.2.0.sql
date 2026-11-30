@@ -24,6 +24,7 @@ CREATE TABLE documentdb_changefeed.feeds (
     PRIMARY KEY (database_name, collection_name)
 );
 REVOKE ALL ON TABLE documentdb_changefeed.feeds FROM PUBLIC;
+CREATE INDEX feeds_relation_id_idx ON documentdb_changefeed.feeds (relation_id);
 
 CREATE TABLE documentdb_changefeed.checkpoints (
     database_name text NOT NULL,
