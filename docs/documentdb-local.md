@@ -2,7 +2,7 @@
 
 Use a disposable environment. This is a demand-driven collection `watch()` proof, not a
 production changefeed. It uses the packaged DocumentDB backend and gateway,
-without the bundled core patch or FULL replica identity.
+without requiring FULL replica identity.
 
 ## Reproduce the complete proof
 
