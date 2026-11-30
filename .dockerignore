@@ -4,4 +4,3 @@
 **/*.bc
 **/__pycache__
 .github
-documentdb-source

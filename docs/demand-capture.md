@@ -83,4 +83,4 @@ UPDATE`; manually registered feeds retain their original ownership semantics.
 Exercise ordinary authenticated watch/getMore with no registration or slot
 creation in its fixture. Cover CRUD, concurrent activation/readers, resume,
 expiry, retained-slot advancement, cleanup, restart, denied activation, and
-unchanged unwatched writes. Keep native and manual-feed regression coverage.
+unchanged unwatched writes. Keep installation and manual-feed regression coverage.

@@ -2,7 +2,7 @@
 
 import json
 
-from fixtures import connect, query
+from helpers import connect, query
 
 
 def main():

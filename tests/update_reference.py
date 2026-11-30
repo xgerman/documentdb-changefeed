@@ -5,7 +5,7 @@ import json
 import random
 from concurrent.futures import ThreadPoolExecutor
 
-from fixtures import connect, expect_error, query
+from helpers import connect, expect_error, query
 
 
 DATABASE = "cf_updates"

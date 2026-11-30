@@ -18,7 +18,7 @@ Use `CONTAINER_RUNTIME=docker` for Docker. All compilers, PostgreSQL tools,
 Python dependencies, and the client run inside containers. The runner exposes
 no host ports and removes only its own container.
 
-It verifies the original native collection fixtures, the logical serving UDF,
+It verifies installation and removal, the logical serving UDF,
 authenticated client `watch()`/`getMore`, independent readers, filtering,
 exclusive resume, operator updates, replacements, no-ops, and replay after
 restarting the same primary. Client fixtures do not register feeds or create
