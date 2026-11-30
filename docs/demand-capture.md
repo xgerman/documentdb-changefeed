@@ -67,8 +67,12 @@ authenticated production format.
 The pinned Local gateway returns `whatsmyuri` without the string `you` field
 required by the public functional harness's capability probe. Consequently that
 harness deselects all four CRUD smoke cases before execution. This is not passing
-coverage and must not be bypassed or fixed through private test provisioning.
-The insert smoke case also watches an absent namespace, a separate known gap.
+coverage and is not fixed through private test provisioning. A separate,
+explicitly diagnostic run used a temporary local probe workaround: update,
+replacement, and delete passed; insert failed because it watches an absent
+namespace. The test cases were unchanged. This is not a stock-suite pass.
+See [the README](../README.md#client-tests-and-known-failures) for the pinned
+test revision and environment.
 
 ## Migration and acceptance
 
