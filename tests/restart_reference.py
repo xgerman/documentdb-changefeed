@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from fixtures import connect, query
+from helpers import connect, query
 
 
 TOKEN = Path("/tmp/cf-restart-token.json")

@@ -4,7 +4,7 @@
 
 Provide an experimental, separately installable collection `watch()` provider
 using PostgreSQL logical decoding and the existing DocumentDB aggregation UDF.
-Do not require a new core hook or the bundled FULL-identity patch.
+Do not require a new core hook or FULL replica identity.
 
 The first milestone supports inserts and deletes, including typed keys and
 large inserted BSON documents. Its opt-in [update/replacement extension](update-events.md)
@@ -14,9 +14,6 @@ starts, distribution, archive access, and durable failover are explicitly
 unsupported. Unsupported mutations must fail rather than disappear or be
 mislabelled. Normal watch requests activate update capture; a document diff is
 not a substitute for the existing update-tracker contract.
-
-The native-WAL decoder remains an independent feasibility experiment. Its
-fixtures and private diagnostic are not the serving implementation.
 
 ## Existing integration contract
 
@@ -73,7 +70,7 @@ Tokens identify the registered slot generation, relation, commit position,
 and event ordinal. Owned-feed tokens also carry an age boundary enforced by
 `resume_retention`. They are opaque, scope-checked reference tokens, not
 authenticated production credentials. Authorization is checked on each read.
-Do not accept tokens from the native-WAL diagnostic or another provider.
+Do not accept tokens from another provider.
 `clusterTime` uses the commit's timestamp in seconds and the commit LSN's low
 word as a reference increment. It is not a production logical-clock contract
 and does not support timestamp starts.
@@ -87,8 +84,8 @@ collection before returning historical images. Plugin metadata is private.
 The extension must not overwrite an existing serving UDF or provider.
 
 The initial runtime target is PostgreSQL 17 and the stock DocumentDB Local
-image used by the integration tests. Native decoder fixtures retain their
-PG16/17/18 matrix. A separate binary is required for each PostgreSQL major.
+image used by the integration tests. Build compatibility checks cover
+PG16/17/18. A separate binary is required for each PostgreSQL major.
 The integration image updates PostgreSQL within its major to match the current
 build headers and adds the BSON runtime dependency. It retains the packaged
 DocumentDB backend and gateway. PostgreSQL's output-plugin allowlist must

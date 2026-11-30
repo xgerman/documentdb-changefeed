@@ -18,9 +18,8 @@ See [the update/replacement design](docs/update-events.md) for capture policy,
 applied update descriptions, and transactional logical messages.
 See [demand activation and retention](docs/demand-capture.md) for lifecycle,
 ownership, migration, and explicit feature gaps.
-The old native-WAL decoder remains an independent experiment, not the serving
-implementation. PostgreSQL 16/17/18 native fixtures are retained; the logical
-provider and real client integration are validated on PostgreSQL 17.
+The provider builds against PostgreSQL 16/17/18. Real collection and client
+integration are validated on PostgreSQL 17.
 
 ## Install into DocumentDB Local
 
@@ -41,8 +40,8 @@ CONTAINER_RUNTIME=podman PG_MAJOR=17 \
   CHANGEFEED_LOGICAL_TEST=1 bash scripts/test-container.sh
 ```
 
-This runs the existing native collection fixtures, logical insert/delete
-and update/replacement regressions, schema upgrade, authenticated client
+This runs installation checks, logical insert/delete and update/replacement
+regressions, schema upgrade, authenticated client
 `watch()`/`getMore` without registration, demand/expiry/cleanup regressions,
 and retained-token replay after a primary restart.
 Use `CONTAINER_RUNTIME=docker` for Docker.
@@ -93,79 +92,24 @@ because it opens a watch before creating its collection. The workaround is not
 part of this repository, and these results are **not a stock-suite or full-suite
 pass**. Broader public change-stream coverage remains unverified.
 
-## Decoder feasibility fixtures
+## Build compatibility and installation checks
 
-The private, superuser-only fixture decoder scans retained local WAL once per
-invocation. It reconstructs committed heap events, including multi-insert row
-ordinals, aborts/subtransactions, and historical compressed/uncompressed TOAST
-images. It never queries the live heap/TOAST table for historical document bytes.
-An in-scan prior image is reused only when its physical TOAST identity matches.
-Missing historical chunks fail explicitly.
-
-The decoder accepts actual DocumentDB collection relations with `object_id`
-and `document` columns of the extension-owned `documentdb_core.bson` type.
-Row-image state uses the complete BSON `object_id`, never the non-unique shard
-key; hash collisions are resolved by exact byte comparison. It also accepts a
-plain fixture relation with a unique `bigint` first column and a non-null
-`bytea` `document` containing BSON bytes. Both require `REPLICA IDENTITY FULL`.
-
-The real-collection suite installs the extension against DocumentDB 0.117-0,
-creates a collection through `documentdb_api.create_collection`, and writes
-through `insert_one`, `update`, and `delete`. It snapshots stored BSON bytes as
-an oracle during writes, then verifies historical decoding after updates and
-deletion. Coverage includes overlapping commits, aborts/savepoints, compressed
-and incompressible external BSON, repeated shard keys, numeric versus string
-IDs, replay, permissions, and installation/removal.
-
-The real-collection integration image currently runs PostgreSQL 17. Separate
-PG16/17/18 fixtures cover native WAL formats, multi-inserts, unchanged external
-attributes, explicit missing-history errors, and memory/range bounds. Live
-DocumentDB collection integration on PG16 and PG18 remains unverified.
-
-Both suites explicitly install a private diagnostic C function; it is not
-included in the extension's installation SQL. No dependency extensions are
-faked. These native-decoder suites are separate from the logical `watch()` proof.
-
-Run dependencies only in containers:
+CI compiles the provider and checks the public headers on PostgreSQL 16, 17,
+and 18. These are build checks, not cross-version runtime validation:
 
 ```sh
-PG_MAJOR=16 bash scripts/test-container.sh
-PG_MAJOR=17 bash scripts/test-container.sh
-PG_MAJOR=18 bash scripts/test-container.sh
-# Use Podman locally:
-CONTAINER_RUNTIME=podman PG_MAJOR=18 bash scripts/test-container.sh
-# Also compile against the real public DocumentDB headers:
-CONTAINER_RUNTIME=podman PG_MAJOR=18 DOCUMENTDB_SOURCE=../documentdb \
-  bash scripts/test-container.sh
-# Exercise actual DocumentDB collections (no gateway or host ports needed):
-CONTAINER_RUNTIME=podman PG_MAJOR=17 \
-  DOCUMENTDB_IMAGE=ghcr.io/documentdb/documentdb/documentdb-local:pg17-0.117.0 \
-  bash scripts/test-container.sh
+podman build --build-arg PG_MAJOR=16 -t localhost/documentdb-changefeed-build:pg16 .
+podman build --build-arg PG_MAJOR=17 -t localhost/documentdb-changefeed-build:pg17 .
+podman build --build-arg PG_MAJOR=18 -t localhost/documentdb-changefeed-build:pg18 .
 ```
 
-The runner creates and removes only its own container, exposes no host ports,
-and pins fixture WAL with a physical slot. The real-collection image builds the
-module separately, retaining the packaged DocumentDB backend and dependencies.
-Build/Python dependencies are installed in containers, not on the host.
+The separate installation job checks that a missing preload produces an explicit
+readiness error and that uninstalling the extension preserves collection reads:
 
-The diagnostic accepts a maximum 256 MiB WAL range and a 1-256 MiB allocation
-budget. It rejects incomplete/future boundaries and unsupported tuple formats.
-Events are identified by commit-record LSN, heap-record LSN, and row ordinal.
-This identity is diagnostic, not an authenticated production resume token.
+```sh
+CONTAINER_RUNTIME=podman CHANGEFEED_LOGICAL_TEST=0 bash scripts/test-container.sh
+```
 
-## Native decoder limits and remaining work
-
-Fixtures start before all captured writes on a single primary, on one unchanged
-heap relation with a stable descriptor and unique, unchanged IDs. BSON IDs must
-be stored inline; external IDs are rejected. The fixtures are not
-arbitrary history queries. The decoder has no durable schema/collection epoch,
-rewrite/drop detection, safe open-transaction replay floor, timeline traversal,
-prepared-transaction/recovery validation, or historical image spill. Speculative
-inserts and truncation are rejected. Incomplete transactions at the supplied end
-are omitted; scanning the original range again after commit includes them.
-Memory exhaustion is an explicit error, not a partial successful batch.
-
-The logical reference does not use this diagnostic or inherit its token format.
-Production readiness still requires broader lifecycle coverage,
-positional update support, authenticated tokens and migration policy, additional
-failure/resource tests, and broader backend/gateway compatibility.
+Integration tests run against the packaged DocumentDB 0.117-0 backend and
+gateway on PostgreSQL 17. Live collection integration on PostgreSQL 16 and 18
+remains unverified. All build and test dependencies stay inside containers.

@@ -4,7 +4,7 @@ ARG PG_MAJOR
 
 RUN apt-get update -qq \
     && apt-get install -y --no-install-recommends \
-       build-essential postgresql-server-dev-${PG_MAJOR} python3-psycopg2 \
+       build-essential postgresql-server-dev-${PG_MAJOR} \
        pkg-config libbson-dev curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -17,4 +17,5 @@ RUN mkdir -p /opt/documentdb-source \
 
 COPY . /usr/src/documentdb-changefeed
 WORKDIR /usr/src/documentdb-changefeed
-RUN make -s -j2 && make -s install
+RUN pg_config --version | grep -q "^PostgreSQL ${PG_MAJOR}\." \
+    && make -s -j2 && make -s install && make -s check-documentdb-headers
